@@ -7,6 +7,7 @@ from controller_algorithm import decide
 # Make "import run_scenario" work no matter which folder you run this from.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from run_scenario import run, traci
+from message_bus import MessageBus
 
 
 # Constants
@@ -81,11 +82,22 @@ JUNCTIONS = {
     },
 }
 
+#Simulated message settings
+USE_MESSAGES = True      # False = every junction works alone
+SEND_INTERVAL = 2.0      # seconds between periodic messages
+MESSAGE_VALID_FOR = 5.0  # a message counts as fresh this long (> SEND_INTERVAL + LATENCY)
+LATENCY = 0.5            # seconds a message takes to arrive
+DROP_RATE = 0.0          # share of messages lost
+
+NEIGHBORS = {
+    "J0": ["J1", "J2", "J17", "J18"],
+    "J1": ["J0"], "J2": ["J0"], "J17": ["J0"], "J18": ["J0"],
+}
 
 # Junction Class
 class JunctionController:
 
-    def __init__(self, tls_id, decide_function):
+    def __init__(self, tls_id, decide_function, bus):
         settings = JUNCTIONS[tls_id]
         self.tls_id = tls_id
         self.name = settings["name"]
@@ -121,6 +133,12 @@ class JunctionController:
             self.last_left_green_time[side] = 0.0
 
         self.set_light(self.greens["NS"])
+
+        self.bus = bus                     # None when USE_MESSAGES is False
+        self.neighbors = NEIGHBORS[tls_id]
+        self.inbox = {}                    # newest message from each neighbor
+        self.sequence = 0
+        self.next_send_time = 0.0
 
     def set_light(self, state):
         if not self.is_safe(state):
@@ -260,6 +278,80 @@ class JunctionController:
             "time_since_left_green": now - self.last_left_green_time[side],
         }
 
+
+    def make_message(self, receiver_id, trigger, now, sides_info):
+        queue_vehicles = {}
+        left_queue = {}
+        for side in sides_info:
+            queue_vehicles[side] = sides_info[side]["queue"]
+            left_queue[side] = sides_info[side]["left_queue"]
+
+        if self.stage == "green":
+            earliest = self.stage_start_time + MIN_GREEN
+            latest = self.stage_start_time + MAX_GREEN
+        else:
+            earliest = None
+            latest = None
+
+        self.sequence += 1
+        return {
+            "schema_version": "1.0",
+            "message_type": "state_update",
+            "trigger": trigger,
+            "sender_id": self.tls_id,
+            "receiver_id": receiver_id,
+            "sequence": self.sequence,
+            "sim_time_s": now,
+            "valid_for_s": MESSAGE_VALID_FOR,
+            "traffic": {
+                "queue_vehicles": queue_vehicles,       # stopped cars per side, all lanes
+                "left_queue_vehicles": left_queue,      # stopped cars per side, left-turn lane
+            },
+            "signal": {
+                "phase": self.current_phase,            # green showing, or the one ending during yellow/all-red
+                "stage": self.stage,                    # "green", "yellow" or "all_red"
+                "next_phase": self.next_phase,          # set during yellow/all-red, else None
+                "stage_elapsed_s": now - self.stage_start_time,
+                "earliest_change_sim_time_s": earliest, # None unless green
+                "latest_change_sim_time_s": latest,     # None unless green
+            },
+        }
+
+
+    def send_periodic(self, now):
+        if self.bus is None or now < self.next_send_time:
+            return
+
+        sides_info = {}
+        for side in self.sides:
+            sides_info[side] = self.measure_side(side, now)
+
+        for neighbor in self.neighbors:
+            message = self.make_message(neighbor, "periodic", now, sides_info)
+            self.bus.send(message, now)
+
+        self.next_send_time = now + SEND_INTERVAL
+
+
+    def read_inbox(self, now):
+        if self.bus is None:
+            return
+        for message in self.bus.receive(self.tls_id, now):
+            sender = message["sender_id"]
+            old = self.inbox.get(sender)
+            if old is None or message["sequence"] > old["sequence"]:
+                self.inbox[sender] = message
+
+
+    def fresh_neighbor_messages(self, now):
+        fresh = {}
+        for sender in self.inbox:
+            message = self.inbox[sender]
+            if now - message["sim_time_s"] <= message["valid_for_s"]:
+                fresh[sender] = message
+        return fresh
+
+
     def make_snapshot(self, now, switch_now):
         sides_info = {}
 
@@ -274,6 +366,7 @@ class JunctionController:
             "time_in_phase": now - self.stage_start_time,
             "must_switch": switch_now,
             "sides": sides_info,
+            "neighbors": self.fresh_neighbor_messages(now),  # {"J0": message, ...}; empty if none
             "params": {
                 "MIN_GREEN": MIN_GREEN,
                 "MAX_GREEN": MAX_GREEN,
@@ -284,8 +377,12 @@ class JunctionController:
                 "TIE_BREAK_RULE": TIE_BREAK_RULE,
             },
         }
+        
 
     def step(self, now):
+        self.read_inbox(now)
+        self.send_periodic(now)
+
         time_in_stage = now - self.stage_start_time
 
         if self.stage == "green":
@@ -338,6 +435,9 @@ class NetworkController:
     def __init__(self, decide_function):
         self.decide = decide_function
         self.junctions = None
+        self.bus = None
+        if USE_MESSAGES:
+            self.bus = MessageBus(latency_s=LATENCY, drop_rate=DROP_RATE, seed=1)
 
     def step(self, now):
         if self.junctions is None:
