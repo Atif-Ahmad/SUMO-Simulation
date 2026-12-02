@@ -4,8 +4,8 @@
 
 # SEEDS="1 2 3 4 5 6 7 8 9 10"
 SEEDS="1 2 3 4 5"
-AM_LEVELS="50 60 65 70 75 80 90 100"
-PM_LEVELS="50 60 65 70 75 80 90 100"
+AM_LEVELS="75 80 90 100 105 115 125"
+PM_LEVELS="75 80 90 100 105 115 125"
 
 run_one () {            # usage: run_one AM 65 3
   period=$1; level=$2; seed=$3

@@ -1,20 +1,22 @@
 import argparse
 import sys
 from pathlib import Path
-from controller_algorithm import decide
 
 
 # Make "import run_scenario" work no matter which folder you run this from.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from run_scenario import run, traci
-from message_bus import MessageBus
+import neighbor_messages   # all message logic: what each junction sends and receives
 
 
 # Constants
-MIN_GREEN = 10.0
-MAX_GREEN = 90.0
+MIN_GREEN = 5.0
+MAX_GREEN = 50.0
 YELLOW_TIME = 3.0
-ALL_RED = 2.0
+ALL_RED = 0.0            
+PERMISSIVE_LEFTS = True  
+                         
+LEFT_CLEARANCE_MIN = 3.0 
 DECISION_INTERVAL = 1.0
 STARVATION_LIMIT = 90.0
 TIE_BREAK_RULE = "keep_current"
@@ -82,17 +84,39 @@ JUNCTIONS = {
     },
 }
 
-#Simulated message settings
-USE_MESSAGES = True      # False = every junction works alone
-SEND_INTERVAL = 2.0      # seconds between periodic messages
-MESSAGE_VALID_FOR = 5.0  # a message counts as fresh this long (> SEND_INTERVAL + LATENCY)
-LATENCY = 0.5            # seconds a message takes to arrive
-DROP_RATE = 0.0          # share of messages lost
+# =============================================================================
+# CHOOSE THE ALGORITHM HERE: keep exactly one block un-commented.
+# ALGORITHM_NAME is written to run_info.json, so metrics.py can tell the runs apart.
+# =============================================================================
 
-NEIGHBORS = {
-    "J0": ["J1", "J2", "J17", "J18"],
-    "J1": ["J0"], "J2": ["J0"], "J17": ["J0"], "J18": ["J0"],
-}
+# Max-pressure (Varaiya 2013): uses the neighbor messages, so keep
+# neighbor_messages.USE_MESSAGES = True
+import max_pressure
+ALGORITHM = max_pressure.decide
+ALGORITHM_NAME = "max_pressure"
+MIN_GREEN = 15.0            # max-pressure switches too often with 5 s (tested)
+
+# Kim et al. 2023, vehicle-count priority (VCP)
+# import kim_priority
+# kim_priority.METRIC = "VCP"
+# ALGORITHM = kim_priority.decide
+# ALGORITHM_NAME = "kim_vcp"
+# DETECT_RANGE = 140          # the paper's radar range
+
+# Kim et al. 2023, vehicle-speed priority (VSP)
+# import kim_priority
+# kim_priority.METRIC = "VSP"
+# ALGORITHM = kim_priority.decide
+# ALGORITHM_NAME = "kim_vsp"
+# DETECT_RANGE = 140
+
+# William's algorithm
+# import controller_algorithm
+# ALGORITHM = controller_algorithm.decide
+# ALGORITHM_NAME = "our_own"
+
+
+# Message settings (USE_MESSAGES, SEND_INTERVAL, LATENCY, ...) live in neighbor_messages.py
 
 # Junction Class
 class JunctionController:
@@ -102,7 +126,18 @@ class JunctionController:
         self.tls_id = tls_id
         self.name = settings["name"]
         self.sides = settings["sides"]
-        self.greens = settings["phases"]   # {"NS": "...", "NS_LEFT": "...", ...}
+        self.greens = dict(settings["phases"])
+
+        # Permissive lefts: in the straight phase, the left-turn lane also gets a yielding green (g)
+        # on the links that are G in that direction's left phase. Same as SUMO's own program.
+        if PERMISSIVE_LEFTS:
+            for through in ["NS", "EW"]:
+                state = list(self.greens[through])
+                left_state = self.greens[through + "_LEFT"]
+                for i in range(len(state)):
+                    if left_state[i] == "G":
+                        state[i] = "g"
+                self.greens[through] = "".join(state)   # {"NS": "...", "NS_LEFT": "...", ...}
         self.decide = decide_function
 
         self.lanes = {}       # all lane ids of each side
@@ -117,9 +152,33 @@ class JunctionController:
 
         self.check_network()
 
+        # For each straight phase: the left-turn lanes it lets go on gaps, and the lanes INSIDE
+        # the junction that those left turns drive over. A car on those inside lanes is a
+        # left-turner stuck in the middle of the junction, waiting for a gap.
+        self.left_lanes_of = {}
+        self.left_inside_lanes_of = {}
+        links = traci.trafficlight.getControlledLinks(self.tls_id)
+        for through in ["NS", "EW"]:
+            left_state = self.greens[through + "_LEFT"]
+            lanes = []
+            inside = []
+            for position in range(len(links)):
+                if left_state[position] == "G" and links[position]:
+                    incoming_lane, outgoing_lane, inside_lane = links[position][0]
+                    if incoming_lane not in lanes:
+                        lanes.append(incoming_lane)
+                    # follow the inside lanes until the car is out of the junction
+                    while inside_lane and inside_lane.startswith(":") and inside_lane not in inside:
+                        inside.append(inside_lane)
+                        next_lanes = traci.lane.getLinks(inside_lane)
+                        inside_lane = next_lanes[0][0] if next_lanes else None
+            self.left_lanes_of[through] = lanes
+            self.left_inside_lanes_of[through] = inside
+
         # Current simulation stuff
         self.current_phase = "NS"
         self.next_phase = None
+        self.pending_phase = None      # where to go after a forced left-turn clearance
         self.stage = "green"
         self.stage_start_time = 0.0
         self.next_decision_time = 0.0
@@ -134,11 +193,19 @@ class JunctionController:
 
         self.set_light(self.greens["NS"])
 
-        self.bus = bus                     # None when USE_MESSAGES is False
-        self.neighbors = NEIGHBORS[tls_id]
-        self.inbox = {}                    # newest message from each neighbor
-        self.sequence = 0
-        self.next_send_time = 0.0
+        # Talking to the neighbors (see neighbor_messages.py)
+        self.messenger = neighbor_messages.NeighborMessenger(tls_id, bus)
+
+    def left_clearance_needed(self, through):
+        """True if a protected left is needed before leaving straight phase `through`:
+        a left-turner is waiting in the junction, or stopped in a left-turn lane."""
+        for lane in self.left_inside_lanes_of[through]:
+            if traci.lane.getLastStepVehicleNumber(lane) > 0:
+                return True
+        for lane in self.left_lanes_of[through]:
+            if traci.lane.getLastStepHaltingNumber(lane) > 0:
+                return True
+        return False
 
     def set_light(self, state):
         if not self.is_safe(state):
@@ -247,10 +314,26 @@ class JunctionController:
         max_wait = 0.0
         left_max_wait = 0.0
 
+        left_vehicles = 0        # cars (moving or not) in the left-turn lane
+        left_speed_sum = 0.0     # sum of their speeds, m/s
+        left_wait = 0.0          # sum of their current standing times, s
+        through_speed_sum = 0.0
+        through_wait = 0.0
+
         for vehicle in vehicles:
-            stopped = traci.vehicle.getSpeed(vehicle) < 0.1
+            speed = traci.vehicle.getSpeed(vehicle)
+            stopped = speed < 0.1
             in_left_lane = traci.vehicle.getLaneID(vehicle) == self.left_lane[side]
             wait = traci.vehicle.getAccumulatedWaitingTime(vehicle)
+            standing = traci.vehicle.getWaitingTime(vehicle)
+
+            if in_left_lane:
+                left_vehicles += 1
+                left_speed_sum += speed
+                left_wait += standing
+            else:
+                through_speed_sum += speed
+                through_wait += standing
 
             if stopped:
                 queue += 1
@@ -276,87 +359,44 @@ class JunctionController:
             "left_max_wait": left_max_wait,
             "time_since_green": now - self.last_green_time[side],
             "time_since_left_green": now - self.last_left_green_time[side],
+            "through_vehicles": len(vehicles) - left_vehicles,
+            "left_vehicles": left_vehicles,
+            "through_speed_sum": through_speed_sum,
+            "left_speed_sum": left_speed_sum,
+            "through_wait": through_wait,
+            "left_wait": left_wait
         }
 
 
-    def make_message(self, receiver_id, trigger, now, sides_info):
-        queue_vehicles = {}
-        left_queue = {}
-        for side in sides_info:
-            queue_vehicles[side] = sides_info[side]["queue"]
-            left_queue[side] = sides_info[side]["left_queue"]
+    def measure_all_sides(self, now):
+        sides_info = {}
+        for side in self.sides:
+            sides_info[side] = self.measure_side(side, now)
+        return sides_info
 
+    def signal_state(self):
+        """What the neighbors are told about this light."""
         if self.stage == "green":
             earliest = self.stage_start_time + MIN_GREEN
             latest = self.stage_start_time + MAX_GREEN
         else:
             earliest = None
             latest = None
-
-        self.sequence += 1
         return {
-            "schema_version": "1.0",
-            "message_type": "state_update",
-            "trigger": trigger,
-            "sender_id": self.tls_id,
-            "receiver_id": receiver_id,
-            "sequence": self.sequence,
-            "sim_time_s": now,
-            "valid_for_s": MESSAGE_VALID_FOR,
-            "traffic": {
-                "queue_vehicles": queue_vehicles,       # stopped cars per side, all lanes
-                "left_queue_vehicles": left_queue,      # stopped cars per side, left-turn lane
-            },
-            "signal": {
-                "phase": self.current_phase,            # green showing, or the one ending during yellow/all-red
-                "stage": self.stage,                    # "green", "yellow" or "all_red"
-                "next_phase": self.next_phase,          # set during yellow/all-red, else None
-                "stage_elapsed_s": now - self.stage_start_time,
-                "earliest_change_sim_time_s": earliest, # None unless green
-                "latest_change_sim_time_s": latest,     # None unless green
-            },
+            "phase": self.current_phase,
+            "stage": self.stage,
+            "next_phase": self.next_phase,
+            "earliest_change": earliest,
+            "latest_change": latest,
         }
 
 
-    def send_periodic(self, now):
-        if self.bus is None or now < self.next_send_time:
-            return
-
-        sides_info = {}
-        for side in self.sides:
-            sides_info[side] = self.measure_side(side, now)
-
-        for neighbor in self.neighbors:
-            message = self.make_message(neighbor, "periodic", now, sides_info)
-            self.bus.send(message, now)
-
-        self.next_send_time = now + SEND_INTERVAL
-
-
-    def read_inbox(self, now):
-        if self.bus is None:
-            return
-        for message in self.bus.receive(self.tls_id, now):
-            sender = message["sender_id"]
-            old = self.inbox.get(sender)
-            if old is None or message["sequence"] > old["sequence"]:
-                self.inbox[sender] = message
-
-
-    def fresh_neighbor_messages(self, now):
-        fresh = {}
-        for sender in self.inbox:
-            message = self.inbox[sender]
-            if now - message["sim_time_s"] <= message["valid_for_s"]:
-                fresh[sender] = message
-        return fresh
-
-
     def make_snapshot(self, now, switch_now):
-        sides_info = {}
+        sides_info = self.measure_all_sides(now)
 
-        for side in self.sides:
-            sides_info[side] = self.measure_side(side, now)
+        # Each side gets "neighbor": the forecast from the junction on the other end of
+        # that road, or None (no neighbor there, or no fresh message).
+        self.messenger.add_neighbor_info(sides_info, now)
 
         return {
             "tls": self.tls_id,
@@ -366,7 +406,6 @@ class JunctionController:
             "time_in_phase": now - self.stage_start_time,
             "must_switch": switch_now,
             "sides": sides_info,
-            "neighbors": self.fresh_neighbor_messages(now),  # {"J0": message, ...}; empty if none
             "params": {
                 "MIN_GREEN": MIN_GREEN,
                 "MAX_GREEN": MAX_GREEN,
@@ -377,11 +416,13 @@ class JunctionController:
                 "TIE_BREAK_RULE": TIE_BREAK_RULE,
             },
         }
-        
+
 
     def step(self, now):
-        self.read_inbox(now)
-        self.send_periodic(now)
+        # Messages first: collect what arrived, and send ours every SEND_INTERVAL seconds.
+        self.messenger.receive(now)
+        if self.messenger.time_to_send(now):
+            self.messenger.send(now, self.measure_all_sides(now), self.signal_state())
 
         time_in_stage = now - self.stage_start_time
 
@@ -391,21 +432,50 @@ class JunctionController:
                 if self.current_phase.endswith("_LEFT"):
                     self.last_left_green_time[side] = now
 
-            if time_in_stage >= MIN_GREEN and now >= self.next_decision_time:
+            # An inserted left clearance may end early: after LEFT_CLEARANCE_MIN, as soon as
+            # no left-turner is left. Every other green waits for MIN_GREEN.
+            if self.pending_phase is not None:
+                own_through = self.current_phase.replace("_LEFT", "")
+                clearance_done = (time_in_stage >= LEFT_CLEARANCE_MIN
+                                  and not self.left_clearance_needed(own_through))
+                ready = clearance_done or time_in_stage >= MIN_GREEN
+            else:
+                ready = time_in_stage >= MIN_GREEN
+
+            if ready and now >= self.next_decision_time:
                 self.next_decision_time = now + DECISION_INTERVAL
                 switch_now = time_in_stage >= MAX_GREEN
 
-                snapshot = self.make_snapshot(now, switch_now)
-                new_phase = self.decide(snapshot)
+                if self.pending_phase is not None:
+                    # This left phase was inserted only to clear left-turners (see below).
+                    # It is done: go where the algorithm wanted to go.
+                    new_phase = self.pending_phase
+                    self.pending_phase = None
+                else:
+                    snapshot = self.make_snapshot(now, switch_now)
+                    new_phase = self.decide(snapshot)
 
-                if new_phase not in PHASES:
-                    raise ValueError("decide function must return one of " + str(PHASES)
-                                     + ", got " + str(new_phase))
+                    if new_phase not in PHASES:
+                        raise ValueError("decide function must return one of " + str(PHASES)
+                                         + ", got " + str(new_phase))
 
-                # At MAX_GREEN, if the algorithm wants to keep it, move to the next phase in PHASES.
-                if switch_now and new_phase == self.current_phase:
-                    position = PHASES.index(self.current_phase)
-                    new_phase = PHASES[(position + 1) % len(PHASES)]
+                    # At MAX_GREEN, if the algorithm wants to keep it, move to the next phase in PHASES.
+                    if switch_now and new_phase == self.current_phase:
+                        position = PHASES.index(self.current_phase)
+                        new_phase = PHASES[(position + 1) % len(PHASES)]
+
+                    # Permissive left-turners may be waiting inside the junction. Before any other
+                    # phase gets green, give them their protected left phase to clear out
+                    # (SUMO's program does the same; skipping it caused junction collisions).
+                    # That left phase lasts MIN_GREEN, then goes on to the phase the algorithm
+                    # asked for, so the light cannot bounce between NS and NS_LEFT.
+                    # Only when a left-turner is actually there; otherwise skip the left arrow.
+                    if PERMISSIVE_LEFTS and self.current_phase in ["NS", "EW"]:
+                        own_left = self.current_phase + "_LEFT"
+                        if (new_phase != self.current_phase and new_phase != own_left
+                                and self.left_clearance_needed(self.current_phase)):
+                            self.pending_phase = new_phase
+                            new_phase = own_left
 
                 if new_phase != self.current_phase:
                     self.next_phase = new_phase
@@ -432,19 +502,18 @@ class JunctionController:
 
 class NetworkController:
 
-    def __init__(self, decide_function):
+    def __init__(self, decide_function, name="NetworkController"):
         self.decide = decide_function
+        self.name = name          # written to run_info.json as "controller"
         self.junctions = None
-        self.bus = None
-        if USE_MESSAGES:
-            self.bus = MessageBus(latency_s=LATENCY, drop_rate=DROP_RATE, seed=1)
+        self.bus = neighbor_messages.make_bus(seed=1)   # None when messages are off
 
     def step(self, now):
         if self.junctions is None:
             self.junctions = {}
 
             for tls_id in JUNCTIONS:
-                self.junctions[tls_id] = JunctionController(tls_id, self.decide)
+                self.junctions[tls_id] = JunctionController(tls_id, self.decide, self.bus)
 
         for tls_id in self.junctions:
             self.junctions[tls_id].step(now)
@@ -499,10 +568,15 @@ def main():
 
     args = parser.parse_args()
 
-    decide_function = placeholder
-    # decide_function = decide
+    decide_function = ALGORITHM
+    if decide_function is None:
+        decide_function = placeholder
+    name = ALGORITHM_NAME
+    if not neighbor_messages.USE_MESSAGES:
+        name = name + "_nomsg"
+    print("algorithm:", name, "| messages:", neighbor_messages.USE_MESSAGES, "| detect range:", DETECT_RANGE)
 
-    controller = NetworkController(decide_function)
+    controller = NetworkController(decide_function, name)
     info = run(
         args.routes,
         1.0,
@@ -511,6 +585,9 @@ def main():
         controller=controller,
         gui=args.gui,
     )
+
+    if controller.bus is not None:
+        print("messages:", controller.bus.stats())
 
     print("phase changes per junction:")
 
