@@ -18,9 +18,11 @@ The idea
 How it is mapped onto our network (our simplifications)
     - Upstream queue: straight + right share lanes, so the straight phase uses `through_queue`;
       a left phase uses `left_queue`.
-    - Downstream queue: the neighbor's stopped cars on the approach the movement drives into
-      (its message's traffic.queue_vehicles[side]). Straight movements use the straight
-      destination; right turns are a small share and are folded into the straight lanes.
+    - Downstream queue: the neighbor's stopped cars on the road the movement drives into. A car
+      leaving towards direction D drives into the neighbor on side D, and that neighbor reports
+      our cars stopped there as snapshot["sides"][D]["neighbor"]["queue_at_neighbor"].
+      Straight movements use the straight destination; right turns are a small share and are
+      folded into the straight lanes.
     - A road that leaves the network has downstream queue 0. So does a neighbor whose latest
       message is missing or stale: the junction then falls back to plain queue lengths.
     - Every movement counts equally (Varaiya weights movements by saturation flow; we do not
@@ -39,27 +41,12 @@ SIDES = {"NS": ["N", "S"], "NS_LEFT": ["N", "S"], "EW": ["E", "W"], "EW_LEFT": [
 STRAIGHT = {"N": "S", "S": "N", "E": "W", "W": "E"}   # direction it leaves towards
 LEFT = {"N": "E", "S": "W", "E": "S", "W": "N"}
 
-# Leaving junction J towards direction D leads into neighbor X, arriving there from side Y.
-# Directions not listed leave the network (downstream queue 0).
-DOWNSTREAM = {
-    "J0":  {"N": ("J1", "S"), "S": ("J18", "N"), "W": ("J2", "E"), "E": ("J17", "W")},
-    "J1":  {"S": ("J0", "N")},
-    "J18": {"N": ("J0", "S")},
-    "J2":  {"E": ("J0", "W")},
-    "J17": {"W": ("J0", "E")},
-}
-
-
 def downstream_queue(snapshot, leave_towards):
-    """Stopped cars waiting on the road a movement drives into (0 if it leaves the network)."""
-    target = DOWNSTREAM[snapshot["tls"]].get(leave_towards)
-    if target is None:
+    """Our cars stopped on the road a movement drives into (0 if it leaves the network)."""
+    neighbor = snapshot["sides"][leave_towards]["neighbor"]    # None: no neighbor / no fresh message
+    if neighbor is None:
         return 0
-    neighbor_id, arrive_side = target
-    message = snapshot["neighbors"].get(neighbor_id)     # only fresh messages are in here
-    if message is None:
-        return 0
-    return message["traffic"]["queue_vehicles"][arrive_side]
+    return neighbor["queue_at_neighbor"]
 
 
 def pressure(snapshot, phase):

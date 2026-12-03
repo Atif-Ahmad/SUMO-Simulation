@@ -71,6 +71,7 @@ def run(route_file, scale, seed, out_dir, net_file=DEFAULT_NET,
         "--log", str(out_dir / "sumo.log"),          # warnings and errors go here
         "--no-step-log", "true",
         "--duration-log.disable", "true",
+        "--collision.check-junctions", "true",   # report cars driving through each other in a junction
     ]
     if gui:
         cmd += ["--start", "true", "--quit-on-end", "true"]
@@ -93,7 +94,7 @@ def run(route_file, scale, seed, out_dir, net_file=DEFAULT_NET,
         "net_file": str(net_file),
         "scale": scale,
         "seed": seed,
-        "controller": type(controller).__name__ if controller is not None else "sumo_actuated",
+        "controller": getattr(controller, "name", type(controller).__name__) if controller is not None else "sumo_actuated",
         "max_time": max_time,
         "end_time": end_time,
         "emptied": emptied,                  # False = hit the time cap with vehicles still around
