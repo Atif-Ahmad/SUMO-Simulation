@@ -36,7 +36,7 @@ REPO = Path(__file__).resolve().parents[1]
 
 # ---- look: one blue/orange/aqua pair of series, quiet grid, dark-grey text --------------------------
 SURFACE, INK, INK2, GRID = "#fcfcfb", "#0b0b0b", "#52514e", "#e4e3df"
-SERIES = ["#2a78d6", "#eb6834", "#1baf7a"]                    # controller 1, 2, 3 in fixed order
+SERIES = ["#2a78d6", "#eb6834", "#1baf7a", "#eda100"]         # controller 1, 2, 3, 4 in fixed order
 plt.rcParams.update({
     "figure.facecolor": SURFACE, "axes.facecolor": SURFACE, "savefig.facecolor": SURFACE,
     "text.color": INK, "axes.labelcolor": INK2, "xtick.color": INK2, "ytick.color": INK2,
